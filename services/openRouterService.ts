@@ -1,14 +1,123 @@
 
 import { QSP_SYSTEM_PROMPT } from "../constants";
 import { QSPAnalysisResult } from "../types";
-import { unseal, DEFAULT_MODEL, FREE_MODEL_CHAIN } from "./keyVault";
+import { unseal, EMERGENCY_MODEL_CHAIN, PREFERRED_FAMILIES } from "./keyVault";
 
 /**
  * خدمة QSP عبر OpenRouter — نماذج مجانية فقط.
- * الاتصال يتم مباشرة من المتصفح إلى https://openrouter.ai/api/v1/chat/completions
+ * الاتصال يتم مباشرة من المتصفح إلى https://openrouter.ai/api/v1
  * - المفتاح يُسترجع من الخزنة المموّهة (services/keyVault.ts) أو من متغير VITE_OPENROUTER_API_KEY للتجاوز.
- * - الافتراضي أقوى نموذج مجاني مستقر، مع تدرّج تلقائي للبدائل المجانية عند 404/429.
+ * - قائمة النماذج المجانية تُجلب حيّة من /models (عام، بلا مفتاح) مع تخزين مؤقت 30 دقيقة.
+ * - المستخدم يختار النموذج من زر الواجهة (يُحفظ في localStorage)، أو يبقى الوضع "تلقائي"
+ *   الذي يجرب أقوى 3 نماذج مجانية متاحة فعلياً ويتدرج تلقائياً عند 404/429.
  */
+
+export interface FreeModel {
+  id: string;
+  name: string;
+  contextLength: number;
+  supportsStructured: boolean;
+}
+
+const MODELS_URL = "https://openrouter.ai/api/v1/models";
+const MODELS_CACHE_KEY = "qsp_free_models_v1";
+const SELECTED_MODEL_KEY = "qsp_selected_model";
+const MODELS_CACHE_TTL = 30 * 60 * 1000; // 30 دقيقة
+
+const safeLocalStorage = (): Storage | null => {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+};
+
+/** النموذج المختار صراحة: تجاوز .env.local ثم اختيار المستخدم من الواجهة */
+export const getSelectedModel = (): string | null => {
+  const envModel: string = (import.meta as any).env?.VITE_OPENROUTER_MODEL || "";
+  if (envModel) return envModel;
+  return safeLocalStorage()?.getItem(SELECTED_MODEL_KEY) || null;
+};
+
+export const setSelectedModel = (id: string | null): void => {
+  const store = safeLocalStorage();
+  if (!store) return;
+  if (id) store.setItem(SELECTED_MODEL_KEY, id);
+  else store.removeItem(SELECTED_MODEL_KEY);
+};
+
+export const modelLabel = (id: string): string => id.replace(/:free$/, "").split("/")[1] || id;
+
+export const formatContext = (n: number): string => {
+  if (!n || n <= 0) return "";
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${m.toFixed(m.toFixed(1).endsWith(".0") ? 0 : 1)}M`;
+  }
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+};
+
+const familyRank = (id: string): number => {
+  const i = PREFERRED_FAMILIES.findIndex((f) => id.startsWith(f + "/"));
+  return i === -1 ? PREFERRED_FAMILIES.length : i;
+};
+
+const sortModels = (models: FreeModel[]): FreeModel[] =>
+  models.sort((a, b) =>
+    familyRank(a.id) - familyRank(b.id) ||
+    Number(b.supportsStructured) - Number(a.supportsStructured) ||
+    b.contextLength - a.contextLength ||
+    a.id.localeCompare(b.id)
+  );
+
+/**
+ * قائمة النماذج المجانية المتاحة فعلياً على OpenRouter الآن (حية، مع تخزين مؤقت).
+ * نقوم بالفلترة على المعرّفات المنتهية بـ :free فقط.
+ */
+export const fetchFreeModels = async (force = false): Promise<FreeModel[]> => {
+  const store = safeLocalStorage();
+  if (!force && store) {
+    try {
+      const cached = JSON.parse(store.getItem(MODELS_CACHE_KEY) || "null");
+      if (cached?.ts && Date.now() - cached.ts < MODELS_CACHE_TTL && Array.isArray(cached.models) && cached.models.length) {
+        return cached.models as FreeModel[];
+      }
+    } catch {
+      /* تخزين تالف — نجلب من جديد */
+    }
+  }
+
+  const res = await fetch(MODELS_URL, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error(`تعذر جلب قائمة النماذج من OpenRouter (رمز ${res.status}).`);
+  const data = await res.json().catch(() => null);
+  const raw: any[] = Array.isArray(data?.data) ? data.data : [];
+
+  const seen = new Set<string>();
+  const models: FreeModel[] = [];
+  for (const m of raw) {
+    const id: string = m?.id || "";
+    if (!id.endsWith(":free") || seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      name: String(m?.name || modelLabel(id)),
+      contextLength: Number(m?.context_length) || 0,
+      supportsStructured: Array.isArray(m?.supported_parameters)
+        ? m.supported_parameters.includes("structured_outputs")
+        : true
+    });
+  }
+  if (!models.length) throw new Error("لا توجد نماذج مجانية متاحة حالياً على OpenRouter.");
+
+  const sorted = sortModels(models);
+  try {
+    store?.setItem(MODELS_CACHE_KEY, JSON.stringify({ ts: Date.now(), models: sorted }));
+  } catch {
+    /* تخزين ممتلئ — غير حرج */
+  }
+  return sorted;
+};
 
 const QSP_SCHEMA = {
   type: "object",
@@ -155,16 +264,27 @@ const parseResult = (body: any, model: string): QSPAnalysisResult => {
   return parsed;
 };
 
+/** بناء سلسلة النماذج: اختيار المستخدم الصريح، أو أقوى 3 نماذج مجانية حية، أو سلسلة الطوارئ */
+const resolveChain = async (): Promise<{ models: string[]; explicit: boolean }> => {
+  const selected = getSelectedModel();
+  if (selected) return { models: [selected], explicit: true };
+  let live: FreeModel[] = [];
+  try {
+    live = await fetchFreeModels();
+  } catch {
+    /* لا يمكن جلب القائمة الآن — سلسلة الطوارئ */
+  }
+  if (live.length) return { models: live.slice(0, 3).map((m) => m.id), explicit: false };
+  return { models: EMERGENCY_MODEL_CHAIN, explicit: false };
+};
+
 export const analyzeQSP = async (inputText: string): Promise<QSPAnalysisResult> => {
   const apiKey = resolveApiKey();
   if (!apiKey) {
     throw new Error("مفتاح OpenRouter غير متوفر. حدّث الخزنة في services/keyVault.ts أو عرّف VITE_OPENROUTER_API_KEY في .env.local.");
   }
 
-  const envModel: string = (import.meta as any).env?.VITE_OPENROUTER_MODEL || "";
-  const preferred = envModel || DEFAULT_MODEL;
-  // سلسلة مجانية بالكامل: المفضّل أولاً ثم البدائل المجانية
-  const models = [preferred, ...FREE_MODEL_CHAIN.filter((m) => m !== preferred)];
+  const { models, explicit } = await resolveChain();
 
   let lastError: Error | null = null;
   for (const model of models) {
@@ -182,9 +302,12 @@ export const analyzeQSP = async (inputText: string): Promise<QSPAnalysisResult> 
     console.error(`OpenRouter Error (${model}):`, out.status, out.body?.error?.message || "");
     lastError = new Error(friendlyError(out.status, out.body?.error?.message || "", model));
 
-    // 404 (نموذج حُذف) أو 429 (حد النموذج المجاني اليومي): نجرّب البديل المجاني التالي
-    if (out.status === 404 || out.status === 429) continue;
+    // 404 (نموذج حُذف) أو 429 (حد النموذج المجاني): نجرّب البديل التالي، أو نوجه المستخدم للزر
+    if ((out.status === 404 || out.status === 429) && !explicit) continue;
+    if (explicit && (out.status === 404 || out.status === 429)) {
+      lastError = new Error(`${friendlyError(out.status, out.body?.error?.message || "", model)} اختر نموذجاً مجانياً آخر من زر «النموذج» في الأعلى.`);
+    }
     throw lastError;
   }
-  throw lastError || new Error("تعذر تنفيذ التحليل عبر جميع النماذج المجانية. حاول لاحقاً.");
+  throw lastError || new Error("فشلت جميع النماذج المجانية. جرّب اختيار نموذج محدد من زر «النموذج» في الأعلى أو حاول لاحقاً.");
 };

@@ -15,10 +15,10 @@
 
 ### Models (free only)
 
-- Default: `openai/gpt-oss-120b:free` — strongest stable free model (Apache 2.0, multiple providers, supports JSON-schema structured output).
-- Automatic fallback chain (all `:free`): `nvidia/nemotron-3-super-120b-a12b:free` → `deepseek/deepseek-v4-flash:free` → `minimax/minimax-m3.1-flash:free` → `z-ai/glm-4.5-air:free`. If the default 404s (model removed) or 429s (per-model free limit), the next one is tried automatically.
+- **Model picker button** (navbar, «النموذج»): fetches the **live** list of free models from `https://openrouter.ai/api/v1/models` (public endpoint), filters `:free` ids, sorts by preferred families → structured-output support → context size, caches for 30 min. Pick any model — saved in `localStorage`.
+- **Auto mode** (default): uses the top-3 of the live free list (strongest first) and automatically tries the next one on 404/429. If the list can't be fetched, a small hardcoded emergency chain is used.
 - Free-tier limits: 20 requests/min and 50 requests/day (1,000/day once the account has ≥10 credits).
-- Override with `.env.local`: `VITE_OPENROUTER_MODEL=<any :free model id from openrouter.ai/models>`, `VITE_OPENROUTER_API_KEY=<key>` (takes priority over the vault).
+- Override with `.env.local`: `VITE_OPENROUTER_MODEL=<any :free model id>` (acts as an explicit selection), `VITE_OPENROUTER_API_KEY=<key>` (takes priority over the vault).
 
 ## Notes
 

@@ -39,15 +39,28 @@ export const unseal = (): string => {
 };
 
 /**
- * سلسلة النماذج المجانية فقط (لا شيء مدفوع).
- * الافتراضي: gpt-oss-120b — الأقوى المستقر بين المجانيين (Apache 2.0، مزوّدون متعددون، يدعم JSON Schema).
- * عند فشل الافتراضي (404 نموذج محذوف أو 429 تجاوز حد النموذج الواحد) نجرب التالي تلقائياً.
+ * ترتيب تفضيل العائلات عند فرز قائمة النماذج المجانية القادمة من OpenRouter مباشرة
+ * (تُستخدم فقط للفرز — النموذج غير الموجود فعلياً لن يظهر أصلاً في القائمة).
  */
-export const DEFAULT_MODEL = "openai/gpt-oss-120b:free";
+export const PREFERRED_FAMILIES = [
+  "deepseek",
+  "qwen",
+  "moonshotai",
+  "z-ai",
+  "minimax",
+  "openai",
+  "nvidia",
+  "meta-llama",
+  "mistralai",
+  "google"
+];
 
-export const FREE_MODEL_CHAIN = [
-  "nvidia/nemotron-3-super-120b-a12b:free", // S-tier، 1M سياق، يدعم structured outputs
-  "deepseek/deepseek-v4-flash:free",        // A+، سياق 1M، قوي في العربية
-  "minimax/minimax-m3.1-flash:free",        // الأعلى في المؤشر المستقل (مستوى Haiku 5.5)
-  "z-ai/glm-4.5-air:free"                   // احتياط خفيف سريع
+/**
+ * سلسلة طوارئ احتياطية (تُجرَّب فقط إذا تعذر جلب القائمة الحية من OpenRouter).
+ * القائمة الحية هي المرجع دائماً.
+ */
+export const EMERGENCY_MODEL_CHAIN = [
+  "openai/gpt-oss-120b:free",
+  "deepseek/deepseek-chat-v3.1:free",
+  "google/gemma-3-27b-it:free"
 ];
