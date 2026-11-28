@@ -1,6 +1,6 @@
 
 import React, { useState, useRef, useEffect } from 'react';
-import { analyzeQSP } from './services/geminiService';
+import { analyzeQSP } from './services/openRouterService';
 import { AnalysisDisplay } from './components/AnalysisDisplay';
 import { ReferenceModal } from './components/ReferenceModal';
 import { ArticleModal } from './components/ArticleModal';
@@ -60,12 +60,7 @@ const App: React.FC = () => {
     } catch (err: any) {
       console.error(err);
       setStatus(AnalysisStatus.ERROR);
-      const msg = err?.message || "";
-      if (msg.includes("xhr error") || msg.includes("500")) {
-        setErrorMsg("عذراً، تعذر الاتصال بخوادم QSP (خطأ في الشبكة). يرجى التأكد من اتصالك والمحاولة مرة أخرى.");
-      } else {
-        setErrorMsg("حدث خطأ أثناء معالجة القوانين السننية. يرجى المحاولة لاحقاً.");
-      }
+      setErrorMsg(err?.message || "حدث خطأ أثناء معالجة القوانين السننية. يرجى المحاولة لاحقاً.");
     }
   };
 
