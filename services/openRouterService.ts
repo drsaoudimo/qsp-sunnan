@@ -1,11 +1,13 @@
 
 import { QSP_SYSTEM_PROMPT } from "../constants";
 import { QSPAnalysisResult } from "../types";
+import { unseal, DEFAULT_MODEL, FREE_MODEL_CHAIN } from "./keyVault";
 
 /**
- * خدمة QSP عبر OpenRouter.
+ * خدمة QSP عبر OpenRouter — نماذج مجانية فقط.
  * الاتصال يتم مباشرة من المتصفح إلى https://openrouter.ai/api/v1/chat/completions
- * باستخدام المفتاح المعرّف في ملف .env.local (متغيرات VITE_*).
+ * - المفتاح يُسترجع من الخزنة المموّهة (services/keyVault.ts) أو من متغير VITE_OPENROUTER_API_KEY للتجاوز.
+ * - الافتراضي أقوى نموذج مجاني مستقر، مع تدرّج تلقائي للبدائل المجانية عند 404/429.
  */
 
 const QSP_SCHEMA = {
@@ -96,24 +98,26 @@ export const extractJson = (raw: string): unknown => {
   return JSON.parse(text);
 };
 
-const friendlyError = (status: number, apiMessage: string): string => {
-  if (status === 401) return "مفتاح OpenRouter غير صالح أو منتهي (401). تأكد من OPENROUTER_API_KEY في ملف .env.local ثم أعد تشغيل الخادم.";
-  if (status === 402) return "لا يوجد رصيد كافٍ في حساب OpenRouter (402). يرجى شحن الحساب من openrouter.ai/credits.";
-  if (status === 404) return "النموذج المحدد غير موجود على OpenRouter (404). غيّر VITE_OPENROUTER_MODEL في ملف .env.local.";
-  if (status === 429) return "تم تجاوز حد الطلبات المسموح (429). انتظر قليلاً ثم أعد المحاولة.";
+const friendlyError = (status: number, apiMessage: string, model = ""): string => {
+  const m = model ? ` [${model}]` : "";
+  if (status === 401) return "مفتاح OpenRouter غير صالح أو منتهي (401). حدّث المفتاح المشفر في services/keyVault.ts ثم أعد البناء.";
+  if (status === 402) return "لا يوجد رصيد كافٍ في حساب OpenRouter (402). النماذج المجانية (المنتهية بـ :free) لا تستهلك رصيداً — تأكد أن النموذج الحالي مجاني.";
+  if (status === 404) return `النموذج ${m} غير متاح حالياً على OpenRouter (404).`;
+  if (status === 429) return "تم تجاوز حد الطلبات المجانية (429: 20 طلب/دقيقة و50 طلب/يوم). جرّب نموذجاً آخر أو انتظر — وسنجرّب البدائل تلقائياً.";
   if (status >= 500) return "خوادم OpenRouter أو مزوّد النموذج تواجه مشكلة مؤقتة. يرجى المحاولة لاحقاً.";
   return apiMessage || `تعذر الاتصال بمحرك OpenRouter (رمز ${status}).`;
 };
 
-export const analyzeQSP = async (inputText: string): Promise<QSPAnalysisResult> => {
-  const env = (import.meta as any).env || {};
-  const apiKey: string = env.VITE_OPENROUTER_API_KEY || "";
-  const model: string = env.VITE_OPENROUTER_MODEL || "google/gemini-3.8-flash";
+const resolveApiKey = (): string => {
+  const envKey: string = (import.meta as any).env?.VITE_OPENROUTER_API_KEY || "";
+  return envKey || unseal();
+};
 
-  if (!apiKey) {
-    throw new Error("مفتاح OpenRouter غير مضبوط. أضف OPENROUTER_API_KEY إلى ملف .env.local ثم أعد تشغيل خادم التطوير.");
-  }
+/** نموذج يدعم المخرجات المهيكلة؟ رسائل الرفض الشائعة من المزوّدين */
+const isSchemaRejection = (body: any): boolean =>
+  /response_format|json_schema|schema|structured/i.test(String(body?.error?.message || ""));
 
+const callOpenRouter = async (apiKey: string, model: string, inputText: string, withSchema: boolean) => {
   let res: Response;
   try {
     res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
@@ -124,39 +128,16 @@ export const analyzeQSP = async (inputText: string): Promise<QSPAnalysisResult> 
         "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "http://localhost:3000",
         "X-Title": "QSP - Quranic Symbolic Prognostics"
       },
-      body: JSON.stringify(buildPayload(inputText, model, true))
+      body: JSON.stringify(buildPayload(inputText, model, withSchema))
     });
   } catch {
     throw new Error("عذراً، تعذر الاتصال بخوادم OpenRouter (خطأ في الشبكة). يرجى التأكد من اتصالك والمحاولة مرة أخرى.");
   }
+  const body = await res.json().catch(() => null);
+  return { ok: res.ok, status: res.status, body };
+};
 
-  const rawBody = await res.text();
-  let body: any = null;
-  try { body = JSON.parse(rawBody); } catch { /* استجابة غير JSON */ }
-
-  if (!res.ok) {
-    // بعض النماذج ترفض المخرجات المهيكلة — نعيد المحاولة بدونه
-    if (res.status === 400 && body?.error?.message &&
-        /response_format|json_schema|schema|structured/i.test(String(body.error.message))) {
-      const retry = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "http://localhost:3000",
-          "X-Title": "QSP - Quranic Symbolic Prognostics"
-        },
-        body: JSON.stringify(buildPayload(inputText, model, false))
-      });
-      const retryBody = await retry.json().catch(() => null);
-      if (!retry.ok) throw new Error(friendlyError(retry.status, retryBody?.error?.message || ""));
-      body = retryBody;
-    } else {
-      console.error("OpenRouter API Error:", res.status, body?.error?.message || rawBody);
-      throw new Error(friendlyError(res.status, body?.error?.message || ""));
-    }
-  }
-
+const parseResult = (body: any, model: string): QSPAnalysisResult => {
   const content: string = body?.choices?.[0]?.message?.content ?? "";
   if (!content) throw new Error("لم يتم استلام استجابة من المحرك.");
 
@@ -165,12 +146,45 @@ export const analyzeQSP = async (inputText: string): Promise<QSPAnalysisResult> 
     parsed = extractJson(content) as QSPAnalysisResult;
   } catch {
     console.error("تعذر تحليل استجابة الموديل:", content.slice(0, 500));
-    throw new Error("عاد الموديل ببيانات غير صالحة. أعد المحاولة أو جرّب نموذجاً آخر عبر VITE_OPENROUTER_MODEL.");
+    throw new Error(`عاد النموذج ${model} ببيانات غير صالحة. أعد المحاولة أو اختر نموذجاً مجانياً آخر عبر VITE_OPENROUTER_MODEL.`);
   }
 
   if (!parsed || typeof parsed.title !== "string" || !Array.isArray(parsed.variables)) {
     throw new Error("استجابة الموديل غير مكتملة. أعد المحاولة أو جرّب نموذجاً آخر.");
   }
-
   return parsed;
+};
+
+export const analyzeQSP = async (inputText: string): Promise<QSPAnalysisResult> => {
+  const apiKey = resolveApiKey();
+  if (!apiKey) {
+    throw new Error("مفتاح OpenRouter غير متوفر. حدّث الخزنة في services/keyVault.ts أو عرّف VITE_OPENROUTER_API_KEY في .env.local.");
+  }
+
+  const envModel: string = (import.meta as any).env?.VITE_OPENROUTER_MODEL || "";
+  const preferred = envModel || DEFAULT_MODEL;
+  // سلسلة مجانية بالكامل: المفضّل أولاً ثم البدائل المجانية
+  const models = [preferred, ...FREE_MODEL_CHAIN.filter((m) => m !== preferred)];
+
+  let lastError: Error | null = null;
+  for (const model of models) {
+    let out = await callOpenRouter(apiKey, model, inputText, true);
+
+    // بعض النماذج ترفض المخرجات المهيكلة — نعيد المحاولة على النموذج نفسه بدونها
+    if (!out.ok && out.status === 400 && isSchemaRejection(out.body)) {
+      out = await callOpenRouter(apiKey, model, inputText, false);
+    }
+
+    if (out.ok) {
+      return parseResult(out.body, model);
+    }
+
+    console.error(`OpenRouter Error (${model}):`, out.status, out.body?.error?.message || "");
+    lastError = new Error(friendlyError(out.status, out.body?.error?.message || "", model));
+
+    // 404 (نموذج حُذف) أو 429 (حد النموذج المجاني اليومي): نجرّب البديل المجاني التالي
+    if (out.status === 404 || out.status === 429) continue;
+    throw lastError;
+  }
+  throw lastError || new Error("تعذر تنفيذ التحليل عبر جميع النماذج المجانية. حاول لاحقاً.");
 };
